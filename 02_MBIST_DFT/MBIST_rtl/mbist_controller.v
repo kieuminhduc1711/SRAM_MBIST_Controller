@@ -7,7 +7,8 @@
 
 module mbist_controller #(
     parameter ADDR_WIDTH = 8,
-    parameter DATA_WIDTH = 8
+    parameter DATA_WIDTH = 8,
+    parameter CNT_WIDTH  = 16      // do rong bo dem so lan doc sai
 )(
     input  wire                  clk,
     input  wire                  rst_n,
@@ -22,8 +23,30 @@ module mbist_controller #(
 
     // Trang thai
     output wire                  test_done,
-    output reg                   test_fail
+    output reg                   test_fail,
+
+    // ---- Thong tin loi (moi) ----
+    // Bus su kien loi: fail_valid = 1 xung 1 chu ky cho MOI lan doc sai
+    //   (tre 1 chu ky so voi luc so sanh, cac tin hieu duoi day hop le cung luc)
+    output reg                   fail_valid,
+    output reg  [ADDR_WIDTH-1:0] fail_addr,      // dia chi o nho doc sai
+    output reg  [DATA_WIDTH-1:0] fail_mask,      // bit = 1 la bit do sai
+    output reg  [2:0]            fail_op,        // phep doc nao sai (OP_*)
+
+    // Thong tin chot lai cua lan sai DAU TIEN va tong so lan sai
+    output reg  [ADDR_WIDTH-1:0] first_fail_addr,
+    output reg  [DATA_WIDTH-1:0] first_fail_mask,
+    output reg  [2:0]            first_fail_op,
+    output reg  [CNT_WIDTH-1:0]  fail_count      // bao hoa o gia tri max
 );
+
+    // Ma phep doc (fail_op / first_fail_op)
+    localparam [2:0]
+        OP_M1_R0 = 3'd0,
+        OP_M2_R1 = 3'd1,
+        OP_M3_R0 = 3'd2,
+        OP_M4_R1 = 3'd3,
+        OP_M5_R0 = 3'd4;
 
     localparam [ADDR_WIDTH-1:0] A_MAX = {ADDR_WIDTH{1'b1}};
     localparam [ADDR_WIDTH-1:0] A_MIN = {ADDR_WIDTH{1'b0}};
@@ -51,6 +74,8 @@ module mbist_controller #(
     // Thanh ghi kiem tra tre 1 chu ky (khop read latency cua SRAM)
     reg                  exp_valid_q;
     reg [DATA_WIDTH-1:0] exp_data_q;
+    reg [ADDR_WIDTH-1:0] addr_d1;       // dia chi cua phep doc dang cho so sanh
+    reg [2:0]            op_d1;         // ma phep doc dang cho so sanh
 
     // ------------------------------------------------------------------------
     // Giai ma trang thai -> tin hieu dieu khien
@@ -71,6 +96,12 @@ module mbist_controller #(
     // Gia tri ky vong cua phep doc dang phat ra
     wire [DATA_WIDTH-1:0] exp_data_now =
         ((state == ST_M2_R1) || (state == ST_M4_R1)) ? D1 : D0;
+
+    // Ma phep doc dang phat ra
+    wire [2:0] op_now = (state == ST_M1_R0) ? OP_M1_R0 :
+                        (state == ST_M2_R1) ? OP_M2_R1 :
+                        (state == ST_M3_R0) ? OP_M3_R0 :
+                        (state == ST_M4_R1) ? OP_M4_R1 : OP_M5_R0;
 
     assign test_done = (state == ST_DONE);
 
@@ -163,29 +194,61 @@ module mbist_controller #(
     end
 
     // ------------------------------------------------------------------------
-    // Thanh ghi: state, dia chi, pipeline ky vong, co FAIL
+    // Thanh ghi: state, dia chi, pipeline ky vong, thong tin loi
     // ------------------------------------------------------------------------
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            state       <= ST_IDLE;
-            addr_q      <= A_MIN;
-            exp_valid_q <= 1'b0;
-            exp_data_q  <= D0;
-            test_fail   <= 1'b0;
+            state           <= ST_IDLE;
+            addr_q          <= A_MIN;
+            exp_valid_q     <= 1'b0;
+            exp_data_q      <= D0;
+            addr_d1         <= A_MIN;
+            op_d1           <= OP_M1_R0;
+            test_fail       <= 1'b0;
+            fail_valid      <= 1'b0;
+            fail_addr       <= A_MIN;
+            fail_mask       <= D0;
+            fail_op         <= OP_M1_R0;
+            first_fail_addr <= A_MIN;
+            first_fail_mask <= D0;
+            first_fail_op   <= OP_M1_R0;
+            fail_count      <= {CNT_WIDTH{1'b0}};
         end else begin
             state       <= next_state;
             addr_q      <= addr_n;
             exp_valid_q <= st_read;
             exp_data_q  <= exp_data_now;
+            addr_d1     <= addr_q;      // di cung nhip voi exp_valid_q
+            op_d1       <= op_now;
+
+            fail_valid  <= 1'b0;        // mac dinh: khong co loi o chu ky nay
 
             if (state == ST_IDLE && test_start) begin
-                test_fail <= 1'b0;                  // bat dau dot test moi
+                // bat dau dot test moi: xoa het ket qua cu
+                test_fail       <= 1'b0;
+                fail_count      <= {CNT_WIDTH{1'b0}};
+                first_fail_addr <= A_MIN;
+                first_fail_mask <= D0;
+                first_fail_op   <= OP_M1_R0;
             end else if (exp_valid_q) begin
-                // Neu sram_dout la X thi phep == cho X -> nhanh else -> bao FAIL
-                if (sram_dout == exp_data_q)
-                    test_fail <= test_fail;
-                else
-                    test_fail <= 1'b1;              // sticky
+                // Giu dang if-match-else de neu sram_dout la X thi van tinh la FAIL
+                if (sram_dout == exp_data_q) begin
+                    // dung, khong lam gi
+                end else begin
+                    test_fail  <= 1'b1;             // sticky
+                    fail_valid <= 1'b1;
+                    fail_addr  <= addr_d1;
+                    fail_mask  <= sram_dout ^ exp_data_q;
+                    fail_op    <= op_d1;
+
+                    if (!test_fail) begin           // lan sai dau tien
+                        first_fail_addr <= addr_d1;
+                        first_fail_mask <= sram_dout ^ exp_data_q;
+                        first_fail_op   <= op_d1;
+                    end
+                    if (fail_count != {CNT_WIDTH{1'b1}})
+                        fail_count <= fail_count + 1'b1;
+                end
             end
         end
     end
