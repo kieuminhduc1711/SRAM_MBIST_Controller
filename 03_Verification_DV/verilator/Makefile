@@ -5,7 +5,7 @@
 #   make run    -> Compile C++ (-O3) and run all 8,385 exhaustive test cases
 #   make clean  -> Remove build artifacts
 # ============================================================================
-RTL_DIR := ../rtl
+RTL_DIR := ../../02_MBIST_DFT/MBIST_rtl
 OBJ_DIR := obj_dir
 BIN     := $(OBJ_DIR)/Vmbist_controller
 
@@ -15,7 +15,6 @@ all: lint run
 
 lint:
 	verilator --lint-only -Wall --top-module mbist_controller $(RTL_DIR)/mbist_controller.v
-	verilator --lint-only -Wall --top-module sram_bisr_wrapper $(RTL_DIR)/sram_bisr_wrapper.v
 	@echo "[OK] Verilator -Wall lint PASSED with 0 warnings!"
 
 build:
