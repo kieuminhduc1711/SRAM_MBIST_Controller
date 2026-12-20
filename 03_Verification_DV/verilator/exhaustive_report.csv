@@ -1,0 +1,9 @@
+fault_class,total_cases,detected_and_exact_loc,classified_exact,errors
+CLEAN,1,1,1,0
+SA0,2048,2048,2048,0
+SA1,2048,2048,2048,0
+TF_UP,2048,2048,2048,0
+TF_DOWN,2048,2048,2048,0
+CF_IN,64,64,64,0
+CF_ID0,64,64,64,0
+CF_ID1,64,64,64,0
