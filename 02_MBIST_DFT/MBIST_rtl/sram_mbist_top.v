@@ -43,7 +43,18 @@ module sram_mbist_top #(
     output wire                  fail_valid,
     output wire [ADDR_WIDTH-1:0] fail_addr,
     output wire [DATA_WIDTH-1:0] fail_mask,
-    output wire [2:0]            fail_op
+    output wire [2:0]            fail_op,
+
+    // Chan doan loi: ket qua tung SRAM
+    output reg  [NUM_MEM*3-1:0]  mem_fail_type_flat,
+    output reg  [NUM_MEM*5-1:0]  mem_fail_syn_flat,
+
+    // Tu sua loi (BISR), ap dung cho SRAM dang chon boi mem_sel
+    input  wire                  bira_clear,    // xoa bang thay the
+    input  wire                  bira_en,       // ghi nhan dia chi loi
+    input  wire                  repair_en,     // chuyen dia chi loi sang o du phong
+    output wire [NUM_MEM*3-1:0]  mem_spare_used_flat,
+    output wire [NUM_MEM-1:0]    mem_unrepairable_vec
 );
 
     wire                  m_cs, m_we;
@@ -54,6 +65,8 @@ module sram_mbist_top #(
     wire [DATA_WIDTH-1:0] c_first_mask;
     wire [2:0]            c_first_op;
     wire [CNT_WIDTH-1:0]  c_fail_cnt;
+    wire [4:0]            c_syn;
+    wire [2:0]            c_type;
 
     mbist_controller #(
         .ADDR_WIDTH(ADDR_WIDTH),
@@ -77,7 +90,9 @@ module sram_mbist_top #(
         .first_fail_addr (c_first_addr),
         .first_fail_mask (c_first_mask),
         .first_fail_op   (c_first_op),
-        .fail_count      (c_fail_cnt)
+        .fail_count      (c_fail_cnt),
+        .first_fail_syndrome (c_syn),
+        .first_fail_type     (c_type)
     );
 
     // MUX Normal / Test
@@ -92,16 +107,48 @@ module sram_mbist_top #(
     genvar g;
     generate
         for (g = 0; g < NUM_MEM; g = g + 1) begin : g_mem
+            wire                  sel = (mem_sel == g);
+            wire                  main_cs, main_we;
+            wire [ADDR_WIDTH-1:0] main_addr;
+            wire [DATA_WIDTH-1:0] main_din, main_dout;
+
+            // Moi SRAM co bang sua loi rieng
+            sram_bisr_wrapper #(
+                .ADDR_WIDTH(ADDR_WIDTH),
+                .DATA_WIDTH(DATA_WIDTH)
+            ) u_bisr (
+                .clk        (clk),
+                .rst_n      (rst_n),
+                .bira_clear (bira_clear & sel),
+                .bira_en    (bira_en & sel & test_mode),
+                .repair_en  (repair_en),
+                .fail_valid (fail_valid),
+                .fail_addr  (fail_addr),
+                .cs         (cs_i & sel),
+                .we         (we_i),
+                .addr       (addr_i),
+                .din        (din_i),
+                .dout       (dout_flat[g*DATA_WIDTH +: DATA_WIDTH]),
+                .main_cs    (main_cs),
+                .main_we    (main_we),
+                .main_addr  (main_addr),
+                .main_din   (main_din),
+                .main_dout  (main_dout),
+                .spare_used (mem_spare_used_flat[g*3 +: 3]),
+                .repairable (),
+                .unrepairable (mem_unrepairable_vec[g])
+            );
+
             sram_1rw #(
                 .ADDR_WIDTH(ADDR_WIDTH),
                 .DATA_WIDTH(DATA_WIDTH)
             ) u_sram (
                 .clk  (clk),
-                .cs   (cs_i & (mem_sel == g)),
-                .we   (we_i),
-                .addr (addr_i),
-                .din  (din_i),
-                .dout (dout_flat[g*DATA_WIDTH +: DATA_WIDTH])
+                .cs   (main_cs),
+                .we   (main_we),
+                .addr (main_addr),
+                .din  (main_din),
+                .dout (main_dout)
             );
         end
     endgenerate
@@ -117,18 +164,24 @@ module sram_mbist_top #(
             mem_fail_addr_flat <= {NUM_MEM*ADDR_WIDTH{1'b0}};
             mem_fail_mask_flat <= {NUM_MEM*DATA_WIDTH{1'b0}};
             mem_fail_cnt_flat  <= {NUM_MEM*CNT_WIDTH{1'b0}};
+            mem_fail_type_flat <= {NUM_MEM*3{1'b0}};
+            mem_fail_syn_flat  <= {NUM_MEM*5{1'b0}};
         end else if (test_start && test_mode) begin
             mem_done_vec[mem_sel] <= 1'b0;
             mem_fail_vec[mem_sel] <= 1'b0;
             mem_fail_addr_flat[mem_sel*ADDR_WIDTH +: ADDR_WIDTH] <= {ADDR_WIDTH{1'b0}};
             mem_fail_mask_flat[mem_sel*DATA_WIDTH +: DATA_WIDTH] <= {DATA_WIDTH{1'b0}};
             mem_fail_cnt_flat [mem_sel*CNT_WIDTH  +: CNT_WIDTH ] <= {CNT_WIDTH{1'b0}};
+            mem_fail_type_flat[mem_sel*3 +: 3] <= 3'd0;
+            mem_fail_syn_flat [mem_sel*5 +: 5] <= 5'd0;
         end else if (test_done) begin
             mem_done_vec[mem_sel] <= 1'b1;
             mem_fail_vec[mem_sel] <= test_fail;
             mem_fail_addr_flat[mem_sel*ADDR_WIDTH +: ADDR_WIDTH] <= c_first_addr;
             mem_fail_mask_flat[mem_sel*DATA_WIDTH +: DATA_WIDTH] <= c_first_mask;
             mem_fail_cnt_flat [mem_sel*CNT_WIDTH  +: CNT_WIDTH ] <= c_fail_cnt;
+            mem_fail_type_flat[mem_sel*3 +: 3] <= c_type;
+            mem_fail_syn_flat [mem_sel*5 +: 5] <= c_syn;
         end
     end
 
