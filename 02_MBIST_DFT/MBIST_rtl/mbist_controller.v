@@ -37,7 +37,14 @@ module mbist_controller #(
     output reg  [ADDR_WIDTH-1:0] first_fail_addr,
     output reg  [DATA_WIDTH-1:0] first_fail_mask,
     output reg  [2:0]            first_fail_op,
-    output reg  [CNT_WIDTH-1:0]  fail_count      // bao hoa o gia tri max
+    output reg  [CNT_WIDTH-1:0]  fail_count,     // bao hoa o gia tri max
+
+    // ---- Chan doan loi (cho o loi DAU TIEN, hop le khi test_done = 1) ----
+    //   syndrome[0..4] = phep doc M1..M5 co sai hay khong (bit chan doan)
+    output reg  [4:0]            first_fail_syndrome,
+    //   0: khong loi, 1: SA0 hoac TF-up, 2: SA1, 3: TF-down,
+    //   4: coupling,  5: khong xac dinh
+    output reg  [2:0]            first_fail_type
 );
 
     // Ma phep doc (fail_op / first_fail_op)
@@ -67,6 +74,15 @@ module mbist_controller #(
         ST_M5_R0  = 4'd10,  // M5: any  (r0)
         ST_M5_CHK = 4'd11,  // cho so sanh lan doc cuoi
         ST_DONE   = 4'd12;
+
+    // Ma loai loi (first_fail_type)
+    localparam [2:0]
+        FT_NONE     = 3'd0,
+        FT_SA0_TFUP = 3'd1,
+        FT_SA1      = 3'd2,
+        FT_TF_DOWN  = 3'd3,
+        FT_COUPLING = 3'd4,
+        FT_UNKNOWN  = 3'd5;
 
     reg [3:0]            state, next_state;
     reg [ADDR_WIDTH-1:0] addr_q, addr_n;
@@ -104,6 +120,31 @@ module mbist_controller #(
                         (state == ST_M4_R1) ? OP_M4_R1 : OP_M5_R0;
 
     assign test_done = (state == ST_DONE);
+
+    // ------------------------------------------------------------------------
+    // Chan doan: bit duoc theo doi = bit sai thap nhat cua lan sai dau tien
+    // ------------------------------------------------------------------------
+    wire [DATA_WIDTH-1:0] diff_now  = sram_dout ^ exp_data_q;
+    wire [DATA_WIDTH-1:0] diag_bit  = first_fail_mask & (~first_fail_mask + 1'b1);
+    wire                  diag_hit  = (addr_d1 == first_fail_addr) &&
+                                      ((diff_now & diag_bit) != D0);
+
+    // Giai ma syndrome {M5,M4,M3,M2,M1} -> loai loi
+    always @(*) begin
+        case (first_fail_syndrome)
+            5'b00000: first_fail_type = test_fail ? FT_UNKNOWN : FT_NONE;
+            5'b01010: first_fail_type = FT_SA0_TFUP;
+            5'b10101: first_fail_type = FT_SA1;
+            5'b10100: first_fail_type = FT_TF_DOWN;
+            5'b01001,                       // CFin,  aggressor < victim
+            5'b01000,                       // CFid0, aggressor < victim
+            5'b00001,                       // CFid1, aggressor < victim
+            5'b00110,                       // CFin,  aggressor > victim
+            5'b00010,                       // CFid0, aggressor > victim
+            5'b00100: first_fail_type = FT_COUPLING; // CFid1, aggr > victim
+            default:  first_fail_type = FT_UNKNOWN;
+        endcase
+    end
 
     // ------------------------------------------------------------------------
     // Next-state va next-address (to hop)
@@ -213,6 +254,7 @@ module mbist_controller #(
             first_fail_mask <= D0;
             first_fail_op   <= OP_M1_R0;
             fail_count      <= {CNT_WIDTH{1'b0}};
+            first_fail_syndrome <= 5'd0;
         end else begin
             state       <= next_state;
             addr_q      <= addr_n;
@@ -230,6 +272,7 @@ module mbist_controller #(
                 first_fail_addr <= A_MIN;
                 first_fail_mask <= D0;
                 first_fail_op   <= OP_M1_R0;
+                first_fail_syndrome <= 5'd0;
             end else if (exp_valid_q) begin
                 // Giu dang if-match-else de neu sram_dout la X thi van tinh la FAIL
                 if (sram_dout == exp_data_q) begin
@@ -245,6 +288,9 @@ module mbist_controller #(
                         first_fail_addr <= addr_d1;
                         first_fail_mask <= sram_dout ^ exp_data_q;
                         first_fail_op   <= op_d1;
+                        first_fail_syndrome[op_d1] <= 1'b1;
+                    end else if (diag_hit) begin    // cung o, cung bit
+                        first_fail_syndrome[op_d1] <= 1'b1;
                     end
                     if (fail_count != {CNT_WIDTH{1'b1}})
                         fail_count <= fail_count + 1'b1;
@@ -255,7 +301,9 @@ module mbist_controller #(
 
 `ifndef SYNTHESIS
     // Hien thi ten trang thai tren waveform
+    /* verilator lint_off UNUSEDSIGNAL */
     reg [79:0] state_name;
+    /* verilator lint_on UNUSEDSIGNAL */
     always @(*) begin
         case (state)
             ST_IDLE   : state_name = "IDLE";
