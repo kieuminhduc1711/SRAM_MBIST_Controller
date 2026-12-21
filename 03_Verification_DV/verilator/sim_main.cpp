@@ -19,12 +19,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
 
-#include "Vmbist_controller.h"
+#include "Vmbist_bisr_harness.h"
 #include "verilated.h"
 
 static constexpr int ADDR_WIDTH = 8;
@@ -56,6 +57,7 @@ struct FaultConfig {
     int       addr  = 0;
     int       bit   = 0;
     int       aggr  = 0;
+    std::vector<int> extra_sa1;   // them cac o SA1 (bit 0) de test nhieu loi
 };
 
 struct RunResult {
@@ -69,22 +71,33 @@ struct RunResult {
     uint16_t fail_count  = 0;
     int      reads       = 0;
     int      writes      = 0;
+    std::map<int, int> fail_log;  // dia chi loi -> cac bit sai (OR lai)
+    // Pass 2 (sau khi sua)
+    bool     repaired_ok  = false;
+    bool     unrepairable = false;
+    int      spare_used   = 0;
 };
 
-static inline void tick_clock(Vmbist_controller* dut,
+static inline void tick_clock(Vmbist_bisr_harness* dut,
                               uint8_t mem[DEPTH],
                               uint8_t& dout_reg,
                               const FaultConfig& fc,
                               int& reads,
                               int& writes) {
     // Capture inputs before posedge (matching Verilog NBA semantics)
-    bool    cs   = dut->mbist_cs;
-    bool    we   = dut->mbist_we;
-    uint8_t addr = dut->mbist_addr;
-    uint8_t din  = dut->mbist_din;
+    bool    cs;
+    bool    we;
+    uint8_t addr;
+    uint8_t din;
 
     // Feed current registered dout into DUT before posedge
-    dut->sram_dout = dout_reg;
+    dut->main_dout = dout_reg;
+    dut->eval();
+    // SRAM chinh nhin thay cs sau khoi BISR
+    cs   = dut->main_cs;
+    we   = dut->main_we;
+    addr = dut->main_addr;
+    din  = dut->main_din;
 
     // Rising edge
     dut->clk = 1;
@@ -107,6 +120,8 @@ static inline void tick_clock(Vmbist_controller* dut,
                     default: break;
                 }
             }
+            for (int a : fc.extra_sa1)
+                if (addr == a) wdata |= 1u;
             mem[addr] = wdata;
 
             // Coupling: aggressor 0 -> 1 transition affects victim
@@ -125,6 +140,8 @@ static inline void tick_clock(Vmbist_controller* dut,
                 if (fc.type == FT_SA0) rdata &= ~mask;
                 if (fc.type == FT_SA1) rdata |=  mask;
             }
+            for (int a : fc.extra_sa1)
+                if (addr == a) rdata |= 1u;
             dout_reg = rdata;
         }
     }
@@ -134,36 +151,42 @@ static inline void tick_clock(Vmbist_controller* dut,
     dut->eval();
 }
 
-static RunResult run_march_c_minus(Vmbist_controller* dut, const FaultConfig& fc) {
-    uint8_t mem[DEPTH];
-    std::memset(mem, 0, sizeof(mem));
-    uint8_t dout_reg = 0;
-    RunResult res;
-
-    // Reset DUT
-    dut->rst_n      = 0;
-    dut->test_start = 0;
-    dut->sram_dout  = 0;
-    for (int i = 0; i < 3; ++i)
-        tick_clock(dut, mem, dout_reg, fc, res.reads, res.writes);
-
-    dut->rst_n = 1;
-    tick_clock(dut, mem, dout_reg, fc, res.reads, res.writes);
-
-    // 1-cycle start pulse
+// Chay 1 lan March C-, ghi lai moi dia chi loi
+static bool run_pass(Vmbist_bisr_harness* dut, const FaultConfig& fc,
+                     uint8_t* mem, uint8_t& dout_reg, RunResult& res) {
     dut->test_start = 1;
     tick_clock(dut, mem, dout_reg, fc, res.reads, res.writes);
     dut->test_start = 0;
 
-    // Run until test_done (expected ~2562 cycles)
     const int MAX_CYCLES = 10000;
-    int cyc = 0;
-    while (!dut->test_done && cyc < MAX_CYCLES) {
+    for (int cyc = 0; cyc < MAX_CYCLES; ++cyc) {
+        if (dut->fail_valid) res.fail_log[dut->fail_addr] |= dut->fail_mask;
+        if (dut->test_done) return true;
         tick_clock(dut, mem, dout_reg, fc, res.reads, res.writes);
-        cyc++;
     }
+    return false;
+}
 
-    if (!dut->test_done) {
+static RunResult run_march_c_minus(Vmbist_bisr_harness* dut, const FaultConfig& fc) {
+    uint8_t mem[DEPTH];
+    std::memset(mem, 0, sizeof(mem));
+    uint8_t dout_reg = 0;
+    RunResult res;
+    int r2 = 0, w2 = 0;
+
+    // Reset DUT
+    dut->rst_n      = 0;
+    dut->test_start = 0;
+    dut->bira_clear = 0;
+    dut->bira_en    = 1;   // pass 1: ghi nhan dia chi loi
+    dut->repair_en  = 0;
+    dut->main_dout  = 0;
+    for (int i = 0; i < 3; ++i)
+        tick_clock(dut, mem, dout_reg, fc, res.reads, res.writes);
+    dut->rst_n = 1;
+    tick_clock(dut, mem, dout_reg, fc, res.reads, res.writes);
+
+    if (!run_pass(dut, fc, mem, dout_reg, res)) {
         res.timed_out = true;
         return res;
     }
@@ -175,12 +198,41 @@ static RunResult run_march_c_minus(Vmbist_controller* dut, const FaultConfig& fc
     res.syndrome   = dut->first_fail_syndrome;
     res.fail_type  = dut->first_fail_type;
     res.fail_count = dut->fail_count;
+
+    // 2 nhip: ve IDLE va de BIRA nhan xung fail_valid cuoi
+    tick_clock(dut, mem, dout_reg, fc, r2, w2);
+    tick_clock(dut, mem, dout_reg, fc, r2, w2);
+
+    // Pass 2: bat sua loi va test lai
+    dut->bira_en   = 0;
+    dut->repair_en = 1;
+    RunResult second;
+    bool finished     = run_pass(dut, fc, mem, dout_reg, second);
+    res.repaired_ok   = finished && !dut->test_fail;
+    res.unrepairable  = dut->unrepairable;
+    res.spare_used    = dut->spare_used;
     return res;
+}
+
+// Vi du: in chi tiet dia chi, bit va loai loi
+static void print_demo(Vmbist_bisr_harness* dut) {
+    static const char* NAMES[] = {"NONE", "SA0/TF-up", "SA1", "TF-down", "COUPLING", "UNKNOWN"};
+    FaultConfig fc;
+    fc.type = FT_SA0; fc.addr = 0x3C; fc.bit = 5;
+    fc.extra_sa1 = {0x10, 0xA0};
+    RunResult r = run_march_c_minus(dut, fc);
+    std::printf("--- DEMO: 3 o loi ---\n");
+    for (const auto& e : r.fail_log)
+        std::printf("  dia chi loi 0x%02X  bit sai 0x%02X\n", e.first, e.second);
+    std::printf("  o loi dau tien: 0x%02X loai %s syndrome 0x%02X\n",
+                r.first_addr, NAMES[r.fail_type], r.syndrome);
+    std::printf("  BISR: dung %d/4 o du phong, test lai %s\n",
+                r.spare_used, r.repaired_ok ? "PASS" : "FAIL");
 }
 
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
-    auto* dut = new Vmbist_controller;
+    auto* dut = new Vmbist_bisr_harness;
 
     long long total_cases = 0;
     long long total_pass  = 0;
@@ -198,7 +250,8 @@ int main(int argc, char** argv) {
         FaultConfig fc{FT_CLEAN, 0, 0, 0};
         RunResult r = run_march_c_minus(dut, fc);
         bool ok = !r.timed_out && !r.test_fail && r.fail_count == 0 &&
-                  r.fail_type == CLS_NONE && r.reads == 5 * DEPTH && r.writes == 5 * DEPTH;
+                  r.fail_type == CLS_NONE && r.reads == 5 * DEPTH && r.writes == 5 * DEPTH &&
+                  r.repaired_ok && r.spare_used == 0;
         total_cases++;
         if (ok) total_pass++; else total_err++;
         std::printf("[%-4s] CLEAN SRAM   : reads=%d writes=%d fail=%d count=%d\n",
@@ -230,7 +283,8 @@ int main(int argc, char** argv) {
                 bool loc_ok = !r.timed_out && r.test_fail &&
                               (r.first_addr == addr) &&
                               (r.first_mask == (1u << bit));
-                bool cls_ok = loc_ok && (r.fail_type == sp.expected_cls);
+                bool cls_ok = loc_ok && (r.fail_type == sp.expected_cls) &&
+                              r.fail_log.size() == 1 && r.repaired_ok && r.spare_used == 1;
                 if (loc_ok) exact_loc++;
                 if (cls_ok) { exact_cls++; total_pass++; }
                 else {
@@ -271,7 +325,8 @@ int main(int argc, char** argv) {
                 bool loc_ok = !r.timed_out && r.test_fail &&
                               (r.first_addr == vict) &&
                               (r.first_mask == (1u << bit));
-                bool cls_ok = loc_ok && (r.fail_type == CLS_COUPLING);
+                bool cls_ok = loc_ok && (r.fail_type == CLS_COUPLING) &&
+                              r.repaired_ok && r.spare_used == 1;
                 if (loc_ok) exact_loc++;
                 if (cls_ok) { exact_cls++; total_pass++; }
                 else {
@@ -287,6 +342,23 @@ int main(int argc, char** argv) {
                     (errs == 0) ? "PASS" : "FAIL", cf.name, exact_loc, cases, exact_cls, cases);
         csv << cf.name << "," << cases << "," << exact_loc << "," << exact_cls << "," << errs << "\n";
     }
+
+    // 4. Nhieu o loi: <= 4 sua duoc, 5 o thi unrepairable
+    for (int n = 2; n <= 5; ++n) {
+        FaultConfig fc;
+        for (int i = 0; i < n; ++i) fc.extra_sa1.push_back(17 + 50 * i);
+        RunResult r = run_march_c_minus(dut, fc);
+        bool ok = !r.timed_out && (int)r.fail_log.size() == n &&
+                  (n <= 4 ? (r.repaired_ok && !r.unrepairable)
+                          : (!r.repaired_ok && r.unrepairable));
+        total_cases++;
+        if (ok) total_pass++; else total_err++;
+        std::printf("[%-4s] MULTI %d o loi: spare=%d unrepairable=%d\n",
+                    ok ? "PASS" : "FAIL", n, r.spare_used, r.unrepairable);
+        csv << "MULTI_" << n << ",1," << (ok ? 1 : 0) << "," << (ok ? 1 : 0) << "," << (ok ? 0 : 1) << "\n";
+    }
+
+    print_demo(dut);
 
     csv.close();
     std::printf("==================================================================\n");
