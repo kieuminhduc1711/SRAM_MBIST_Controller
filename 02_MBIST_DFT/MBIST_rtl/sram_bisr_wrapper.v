@@ -15,7 +15,7 @@
 module sram_bisr_wrapper #(
     parameter ADDR_WIDTH = 8,
     parameter DATA_WIDTH = 8,
-    parameter NUM_SPARE  = 4
+    parameter NUM_SPARE  = 4      // co dinh 4 (hit_slot 2 bit)
 )(
     input  wire                  clk,
     input  wire                  rst_n,
@@ -73,7 +73,7 @@ module sram_bisr_wrapper #(
             for (i_hit = 0; i_hit < NUM_SPARE; i_hit = i_hit + 1) begin
                 if (remap_valid[i_hit] && (remap_addr[i_hit] == addr)) begin
                     addr_hit = 1'b1;
-                    hit_slot = i_hit[1:0];
+                    hit_slot = 2'(i_hit);
                 end
             end
         end
