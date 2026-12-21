@@ -33,7 +33,8 @@ module tb_top;
         .func_cs(func_cs), .func_we(func_we), .func_addr(func_addr),
         .func_din(func_din), .func_dout(func_dout),
         .test_done(test_done), .test_fail(test_fail),
-        .mem_done_vec(mem_done_vec), .mem_fail_vec(mem_fail_vec)
+        .mem_done_vec(mem_done_vec), .mem_fail_vec(mem_fail_vec),
+        .bira_clear(1'b0), .bira_en(1'b0), .repair_en(1'b0)
     );
 
     initial clk = 0;
