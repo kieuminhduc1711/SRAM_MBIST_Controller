@@ -11,7 +11,10 @@ module mbist_fault_case #(
     input  wire rst_n,
     input  wire start,
     output wire done,
-    output wire fail
+    output wire fail,
+    output wire [7:0] f_addr_o,
+    output wire [7:0] f_mask_o,
+    output wire [2:0] f_type_o
 );
     wire       cs, we;
     wire [7:0] a, d, q;
@@ -19,7 +22,9 @@ module mbist_fault_case #(
     mbist_controller #(.ADDR_WIDTH(8), .DATA_WIDTH(8)) u_m (
         .clk(clk), .rst_n(rst_n), .test_start(start),
         .mbist_cs(cs), .mbist_we(we), .mbist_addr(a), .mbist_din(d),
-        .sram_dout(q), .test_done(done), .test_fail(fail)
+        .sram_dout(q), .test_done(done), .test_fail(fail),
+        .first_fail_addr(f_addr_o), .first_fail_mask(f_mask_o),
+        .first_fail_type(f_type_o)
     );
 
     sram_fault_model #(
@@ -104,6 +109,9 @@ module tb_mbist_fault;
     reg  start;
     wire [NC-1:0] done_v;
     wire [NC-1:0] fail_v;
+    wire [7:0]    addr_v [0:NC-1];
+    wire [7:0]    mask_v [0:NC-1];
+    wire [2:0]    type_v [0:NC-1];
 
     genvar i;
     generate
@@ -112,7 +120,8 @@ module tb_mbist_fault;
                 .FT(f_type(i)), .FA(f_addr(i)), .FB(f_bit(i)), .AA(f_aggr(i))
             ) u (
                 .clk(clk), .rst_n(rst_n), .start(start),
-                .done(done_v[i]), .fail(fail_v[i])
+                .done(done_v[i]), .fail(fail_v[i]),
+                .f_addr_o(addr_v[i]), .f_mask_o(mask_v[i]), .f_type_o(type_v[i])
             );
         end
     endgenerate
@@ -158,6 +167,8 @@ module tb_mbist_fault;
                     det = det + 1;
                     $display("DETECTED case %0d: type=%0d addr=%0d bit=%0d aggr=%0d",
                              n, f_type(n), f_addr(n), f_bit(n), f_aggr(n));
+                    $display("    -> dia chi loi=0x%02h mask=%08b loai=%0d (1:SA0/TFup 2:SA1 3:TFdown 4:CF 5:?)",
+                             addr_v[n], mask_v[n], type_v[n]);
                 end else begin
                     err = err + 1;
                     $display("MISS     case %0d: type=%0d addr=%0d bit=%0d aggr=%0d",
